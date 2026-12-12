@@ -175,8 +175,8 @@ public class Trigger extends AbstractTrigger implements PollingTriggerInterface,
     private Property<ListInterface.Filter> filter = Property.ofValue(Filter.FILES);
 
     @Schema(
-        title = "The maximum number of files to retrieve at once",
-        description = "Limits the number of blobs retrieved per polling interval. If not specified, all matching blobs will be retrieved."
+        title = "The maximum number of blobs that trigger an execution per poll",
+        description = "Blobs already seen do not count toward this limit. Blobs over the limit are picked up on the next poll."
     )
     @Builder.Default
     @PluginProperty(group = "execution")
@@ -291,7 +291,6 @@ public class Trigger extends AbstractTrigger implements PollingTriggerInterface,
                 return true;
             })
             .map(item -> Blob.of(containerAsyncClient.getBlobContainerName(), item))
-            .take(rMaxFiles)
             .subscribe(
                 list::add,
                 err ->
@@ -316,18 +315,21 @@ public class Trigger extends AbstractTrigger implements PollingTriggerInterface,
             return Optional.empty();
         }
 
-        if (list.size() == rMaxFiles) {
-            runContext.logger().warn("Listing returned {} blobs but maxFiles limit is {}. More blobs may remain.", list.size(), rMaxFiles);
-        }
-
         var previousState = readState(runContext, rStateKey, rStateTtl);
         var rAction = runContext.render(this.action).as(ActionInterface.Action.class).orElse(null);
         var firing = new ArrayList<Map.Entry<Blob, ChangeType>>();
+        var deferred = 0;
 
         for (var blob : list) {
             var uri = String.format("az://%s/%s", runContext.render(container).as(String.class).orElse(""), blob.getName());
             var modifiedAt = Optional.ofNullable(blob.getLastModified()).map(OffsetDateTime::toInstant).orElse(Instant.now());
             var version = Optional.ofNullable(blob.getETag()).orElse(String.valueOf(modifiedAt.toEpochMilli()));
+
+            // Left out of the state so that it fires on a later poll.
+            if (firing.size() >= rMaxFiles && shouldFire(previousState.get(uri), version, rOn)) {
+                deferred++;
+                continue;
+            }
 
             var candidate = StatefulTriggerService.Entry.candidate(uri, version, modifiedAt);
             var stateChange = computeAndUpdateState(previousState, candidate, rOn);
@@ -335,6 +337,10 @@ public class Trigger extends AbstractTrigger implements PollingTriggerInterface,
             if (stateChange.fire()) {
                 firing.add(Map.entry(blob, stateChange.isNew() ? ChangeType.CREATE : ChangeType.UPDATE));
             }
+        }
+
+        if (deferred > 0) {
+            runContext.logger().warn("{} more blobs changed beyond the maxFiles limit of {} and will be picked up on the next poll.", deferred, rMaxFiles);
         }
 
         // Fail before any download or state write so a collision does not mark the blobs as seen.
